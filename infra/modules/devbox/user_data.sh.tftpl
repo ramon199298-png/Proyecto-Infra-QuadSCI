@@ -1,0 +1,111 @@
+#!/bin/bash
+# Rendered by Terraform; cloud-init runs it once per instance.
+set -euxo pipefail
+exec > >(tee -a /var/log/devbox-bootstrap.log) 2>&1
+
+HOME_VOLUME_ID="${home_volume_id}"
+CODE_SERVER_PORT="${code_server_port}"
+APP_URL="${app_url}"
+DEV_USER="ec2-user"
+
+# --- /home on the dedicated EBS volume ---
+# Nitro exposes EBS as NVMe; the by-id link carries the volume id without the dash.
+# The attachment is created after the instance, so wait for it.
+DEV_LINK="/dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_$(echo "$HOME_VOLUME_ID" | tr -d '-')"
+for i in $(seq 1 120); do
+  [ -e "$DEV_LINK" ] && break
+  echo "waiting for home volume ($i)..."; sleep 5
+done
+[ -e "$DEV_LINK" ] || { echo "home volume $HOME_VOLUME_ID never attached" >&2; exit 1; }
+DEVICE="$(readlink -f "$DEV_LINK")"
+
+if ! blkid "$DEVICE" >/dev/null 2>&1; then
+  # First use: format and copy the AMI's /home onto it.
+  mkfs.xfs -L devhome "$DEVICE"
+  mkdir -p /mnt/newhome
+  mount "$DEVICE" /mnt/newhome
+  cp -a /home/. /mnt/newhome/
+  umount /mnt/newhome
+fi
+
+UUID="$(blkid -s UUID -o value "$DEVICE")"
+grep -q "$UUID" /etc/fstab || echo "UUID=$UUID /home xfs defaults,nofail 0 2" >> /etc/fstab
+mount -a
+chown "$DEV_USER:$DEV_USER" "/home/$DEV_USER" || true
+
+# --- tooling ---
+dnf -y install git docker jq unzip tmux make gcc python3-pip dnf-plugins-core bind-utils
+
+systemctl enable --now docker
+usermod -aG docker "$DEV_USER"
+
+# terraform from the HashiCorp repo
+dnf config-manager --add-repo https://rpm.releases.hashicorp.com/AmazonLinux/hashicorp.repo
+dnf -y install terraform
+
+# code-server listens on localhost only; reached through SSM port forwarding.
+curl -fsSL https://code-server.dev/install.sh | sh -s -- --method=standalone --prefix=/usr/local
+cat > /etc/systemd/system/code-server.service <<EOF
+[Unit]
+Description=code-server
+After=network-online.target
+
+[Service]
+Type=exec
+User=$DEV_USER
+Environment=HOME=/home/$DEV_USER
+WorkingDirectory=/home/$DEV_USER
+ExecStart=/usr/local/bin/code-server
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload
+CS_CONFIG_DIR="/home/$DEV_USER/.config/code-server"
+if [ ! -f "$CS_CONFIG_DIR/config.yaml" ]; then
+  mkdir -p "$CS_CONFIG_DIR"
+  cat > "$CS_CONFIG_DIR/config.yaml" <<EOF
+bind-addr: 127.0.0.1:$CODE_SERVER_PORT
+auth: none
+cert: false
+EOF
+  chown -R "$DEV_USER:$DEV_USER" "/home/$DEV_USER/.config"
+fi
+systemctl enable --now code-server
+
+# --- CloudWatch agent: memory and disk, which EC2 doesn't report by itself ---
+dnf -y install amazon-cloudwatch-agent
+cat > /opt/aws/amazon-cloudwatch-agent/etc/devbox.json <<'EOF'
+{
+  "agent": { "metrics_collection_interval": 60 },
+  "metrics": {
+    "append_dimensions": { "InstanceId": "$${aws:InstanceId}" },
+    "aggregation_dimensions": [["InstanceId", "path"], ["InstanceId"]],
+    "metrics_collected": {
+      "mem": { "measurement": ["used_percent"] },
+      "disk": { "measurement": ["used_percent"], "resources": ["/", "/home"], "drop_device": true }
+    }
+  }
+}
+EOF
+/opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl -a fetch-config -m ec2 -s \
+  -c file:/opt/aws/amazon-cloudwatch-agent/etc/devbox.json
+
+# --- shell helpers ---
+cat > /etc/profile.d/devbox.sh <<EOF
+export APP_URL="$APP_URL"
+alias app-check='curl -sS -i "\$APP_URL"'
+EOF
+
+cat > /etc/motd <<EOF
+
+  QuadSci dev environment (no public IP, reached via SSM)
+  - /home is a persistent EBS volume ($HOME_VOLUME_ID)
+  - Tooling: git, docker, terraform, aws cli, code-server on 127.0.0.1:$CODE_SERVER_PORT
+  - Test the private app:  curl $APP_URL   (or: app-check)
+  - Work as the dev user:  sudo su - $DEV_USER
+
+EOF
+
+echo "devbox bootstrap complete"

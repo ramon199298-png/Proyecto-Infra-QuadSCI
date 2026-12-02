@@ -1,0 +1,4 @@
+# Copy to backend.hcl and fill in with the output of the bootstrap/ stack:
+#   cd ../bootstrap && terraform output -raw backend_hcl > ../infra/backend.hcl
+bucket = "quadsci-challenge-tfstate-<ACCOUNT_ID>-us-east-1"
+region = "us-east-1"

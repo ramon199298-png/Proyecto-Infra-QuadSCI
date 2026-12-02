@@ -1,0 +1,17 @@
+version: 0.2
+
+# REPO_URI, REPO_NAME and IMAGE_TAG come from the CodeBuild project / start-build override.
+phases:
+  build:
+    commands:
+      - |
+        set -e
+        if aws ecr describe-images --repository-name "$REPO_NAME" --image-ids imageTag="$IMAGE_TAG" >/dev/null 2>&1; then
+          echo "Image $REPO_URI:$IMAGE_TAG already exists (tags are immutable), skipping build"
+        else
+          echo "Logging in to ECR"
+          aws ecr get-login-password --region "$AWS_DEFAULT_REGION" | docker login --username AWS --password-stdin "${REPO_URI%%/*}"
+          echo "Building $REPO_URI:$IMAGE_TAG"
+          docker build -t "$REPO_URI:$IMAGE_TAG" .
+          docker push "$REPO_URI:$IMAGE_TAG"
+        fi
