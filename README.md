@@ -8,9 +8,7 @@ Private AWS environment built with Terraform. It has:
 
 A single `terraform apply` builds and deploys it.
 
-![Architecture](docs/architecture.svg)
-
-Source: [`docs/architecture.drawio`](docs/architecture.drawio).
+Architecture diagram: [`docs/architecture.svg`](docs/architecture.svg).
 
 ## 1. Provider
 
