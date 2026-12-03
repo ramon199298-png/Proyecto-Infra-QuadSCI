@@ -1,17 +1,20 @@
 version: 0.2
 
 # REPO_URI, REPO_NAME and IMAGE_TAG come from the CodeBuild project / start-build override.
+# No `set -e`: CodeBuild runs every command in one shell, and an early exit there
+# kills the shell before the error output is shipped to CloudWatch. Each list item
+# below already fails the phase on a non-zero exit.
 phases:
+  pre_build:
+    commands:
+      - echo "Target image $REPO_URI:$IMAGE_TAG"
+      - docker version
+      - aws ecr get-login-password --region "$AWS_DEFAULT_REGION" | docker login --username AWS --password-stdin "${REPO_URI%%/*}"
   build:
     commands:
       - |
-        set -e
         if aws ecr describe-images --repository-name "$REPO_NAME" --image-ids imageTag="$IMAGE_TAG" >/dev/null 2>&1; then
-          echo "Image $REPO_URI:$IMAGE_TAG already exists (tags are immutable), skipping build"
+          echo "Tag $IMAGE_TAG already in ECR (immutable tags), skipping build"
         else
-          echo "Logging in to ECR"
-          aws ecr get-login-password --region "$AWS_DEFAULT_REGION" | docker login --username AWS --password-stdin "${REPO_URI%%/*}"
-          echo "Building $REPO_URI:$IMAGE_TAG"
-          docker build -t "$REPO_URI:$IMAGE_TAG" .
-          docker push "$REPO_URI:$IMAGE_TAG"
+          docker build -t "$REPO_URI:$IMAGE_TAG" . && docker push "$REPO_URI:$IMAGE_TAG"
         fi
