@@ -1,7 +1,7 @@
 # QuadSci Cloud Engineer Exercise
 
 - **Provider:** AWS.
-- **IaC:** Terraform `>= 1.11`, AWS provider `~> 6.0`. Default region is `us-east-1`; 
+- **IaC:** Terraform `>= 1.11`, AWS provider `~> 6.0`. Default region is `us-east-1`; it is a variable.
 - **Architecture:** my own design, described below.
 - **Diagram:** [`docs/architecture.drawio`](docs/architecture.drawio), with a PNG export at `docs/architecture.png`.
 
@@ -154,7 +154,23 @@ The cost of this approach is a `local-exec`, which needs the AWS CLI on the mach
 
 Everything is in CloudWatch in the same account, defined in `infra/modules/monitoring`. That keeps alarms in the same codebase and the same `apply` as the resources they watch: a renamed service or a new instance can't leave an alarm pointing at nothing.
 
+### What
 
+| Signal | How it's collected | Alarm | Why this one |
+|---|---|---|---|
+| App reachable from inside the VPC | Lambda probe in the private tier, every 60 s; emits metrics via Embedded Metric Format | `Availability < 1` in 2 of 3 minutes; missing data counts as failing | This is the check that matches the requirement ("curl it from inside"). Every infra metric can be green while the SG, DNS or app is broken. |
+| App latency | same probe | p90 > 500 ms for 5 min | Catches degradation before it's an outage |
+| Running tasks | Container Insights | running < desired for 3 min | Crash loops, failed placements |
+| ECS CPU / memory | `AWS/ECS` | > 80% for 10 min | Capacity, or a leak, before it becomes an OOM kill |
+| Failed deployment / essential container exit | EventBridge `aws.ecs` events | routed straight to SNS | These are events, not metrics. The circuit breaker rolls back silently otherwise. |
+| Build failures | `AWS/CodeBuild` | any failed build | A failed build blocks every deploy |
+| Devbox hardware | `StatusCheckFailed_System` | alarm + EC2 **auto-recover** action | Self-heals; `/home` is EBS, so nothing is lost |
+| Devbox OS | `StatusCheckFailed_Instance` | alarm | Needs a human (reboot via SSM) |
+| Devbox `/home` usage, memory | CloudWatch agent, installed by `user_data` | `/home` > 85% | EC2 doesn't report disk or memory by itself; a full home volume is the most likely way the devbox becomes unusable |
+| NAT port exhaustion | `AWS/NATGateway ErrorPortAllocation` | > 0 | Shows up as random timeouts in builds and on the devbox, and is hard to diagnose otherwise |
+| Rejected traffic | VPC Flow Logs (REJECT only) to CloudWatch Logs | none, used for investigation | Answers "why can't X reach Y". REJECT-only keeps volume and cost down. |
+
+Alarms publish to an SNS topic encrypted with its own KMS key. CloudWatch can't publish to a topic encrypted with the AWS-managed SNS key. Emails from `var.alert_emails` are subscribed to the topic; each recipient has to confirm once. The CloudWatch dashboard (`terraform output dashboard_url`) shows the same signals plus an alarm status widget.
 
 Design choices behind the alerting:
 
@@ -314,6 +330,7 @@ terraform apply   # puts desired_count back; both alarms return to OK
 ## Assumptions and exceptions
 
 - **The public subnet exists only for the NAT gateway.** Its Elastic IP is the exception the exercise allows. No subnet maps public IPs on launch.
+- **"Reach each other" is about routing, not open ports.** Both tiers share the VPC local route, so traffic can flow either way. Security groups then allow only what is needed: app port from the VPC into the isolated tier. The devbox deliberately accepts no inbound connections, because nothing needs to initiate a connection to it.
 - **A single NAT gateway** (cost); see the network section.
 - **CodeBuild is in the private tier, not the isolated one,** because it has to pull a public base image. The runtime never has an internet path.
 - **The build step is a `local-exec`** and needs the AWS CLI where Terraform runs. In a team setup the build would move to CI and Terraform would only deploy.

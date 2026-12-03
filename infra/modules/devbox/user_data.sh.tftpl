@@ -34,14 +34,35 @@ mount -a
 chown "$DEV_USER:$DEV_USER" "/home/$DEV_USER" || true
 
 # --- tooling ---
-dnf -y install git docker jq unzip tmux make gcc python3-pip dnf-plugins-core bind-utils
+dnf -y install git docker jq unzip tmux make gcc python3-pip bind-utils
 
 systemctl enable --now docker
 usermod -aG docker "$DEV_USER"
 
-# terraform from the HashiCorp repo
-dnf config-manager --add-repo https://rpm.releases.hashicorp.com/AmazonLinux/hashicorp.repo
-dnf -y install terraform
+# --- CloudWatch agent: memory and disk, which EC2 doesn't report by itself ---
+dnf -y install amazon-cloudwatch-agent
+cat > /opt/aws/amazon-cloudwatch-agent/etc/devbox.json <<'EOF'
+{
+  "agent": { "metrics_collection_interval": 60 },
+  "metrics": {
+    "append_dimensions": { "InstanceId": "$${aws:InstanceId}" },
+    "aggregation_dimensions": [["InstanceId", "path"], ["InstanceId"]],
+    "metrics_collected": {
+      "mem": { "measurement": ["used_percent"] },
+      "disk": { "measurement": ["used_percent"], "resources": ["/", "/home"], "drop_device": true }
+    }
+  }
+}
+EOF
+/opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl -a fetch-config -m ec2 -s \
+  -c file:/opt/aws/amazon-cloudwatch-agent/etc/devbox.json
+
+# terraform: official release zip. The HashiCorp rpm repo keys on $releasever,
+# which on AL2023 is a dated string the repo doesn't publish.
+TF_VERSION="$(curl -fsSL https://checkpoint-api.hashicorp.com/v1/check/terraform | jq -r .current_version)"
+curl -fsSL -o /tmp/terraform.zip "https://releases.hashicorp.com/terraform/$TF_VERSION/terraform_"$TF_VERSION"_linux_amd64.zip"
+unzip -o -q /tmp/terraform.zip -d /usr/local/bin terraform
+rm -f /tmp/terraform.zip
 
 # code-server listens on localhost only; reached through SSM port forwarding.
 curl -fsSL https://code-server.dev/install.sh | sh -s -- --method=standalone --prefix=/usr/local
@@ -73,24 +94,6 @@ EOF
   chown -R "$DEV_USER:$DEV_USER" "/home/$DEV_USER/.config"
 fi
 systemctl enable --now code-server
-
-# --- CloudWatch agent: memory and disk, which EC2 doesn't report by itself ---
-dnf -y install amazon-cloudwatch-agent
-cat > /opt/aws/amazon-cloudwatch-agent/etc/devbox.json <<'EOF'
-{
-  "agent": { "metrics_collection_interval": 60 },
-  "metrics": {
-    "append_dimensions": { "InstanceId": "$${aws:InstanceId}" },
-    "aggregation_dimensions": [["InstanceId", "path"], ["InstanceId"]],
-    "metrics_collected": {
-      "mem": { "measurement": ["used_percent"] },
-      "disk": { "measurement": ["used_percent"], "resources": ["/", "/home"], "drop_device": true }
-    }
-  }
-}
-EOF
-/opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl -a fetch-config -m ec2 -s \
-  -c file:/opt/aws/amazon-cloudwatch-agent/etc/devbox.json
 
 # --- shell helpers ---
 cat > /etc/profile.d/devbox.sh <<EOF
